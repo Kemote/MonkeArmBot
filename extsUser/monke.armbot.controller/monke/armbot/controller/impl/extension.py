@@ -31,8 +31,12 @@ import omni.timeline
 import omni.usd
 
 from asyncua import Client, ua
-from pxr import UsdPhysics
+from pxr import Tf, Usd, UsdPhysics
 from .ui_builder import UIBuilder
+
+# attributes and relationships the OPC UA mapping is built from: editing any of them rebuilds it
+WATCHED_PROPERTIES = {"monke:macAddress", "monke:signalName", "monke:device"}
+REBUILD_DELAY = 0.5     # seconds without further changes before the mapping is rebuilt
 
 
 class UaClient:
@@ -100,7 +104,9 @@ class Extension(omni.ext.IExt):
         self.timeline = omni.timeline.get_timeline_interface()
         self._opc_joints_signals = []   # [(mac, signal name, joint prim path)]
         self._drive_targets = {}        # {joint prim path: drive targetPosition attribute}
-        self._ua_client = UaClient()
+        self._opc_client = UaClient()
+        self._usd_listener = None       # USD change notice, registered per stage
+        self._rebuild_task = None       # pending debounced rebuild
 
         # UI handler
         self.ui_builder = UIBuilder(window_title="Monke Armbot Controller", menu_path="Window/Monke Armbot Controller")
@@ -108,7 +114,7 @@ class Extension(omni.ext.IExt):
         # subscribe to stage and timeline events
         self._stage_sub = self.usd_ctx.get_stage_event_stream().create_subscription_to_pop(self._on_stage_event)
         self._timeline_sub = self.timeline.get_timeline_event_stream().create_subscription_to_pop(self._on_timeline_event)
-        self._physx = omni.physx.get_physx_interface().subscribe_physics_on_step_events(self._on_physics_step, pre_step=True, order=0)
+        self._physx_sub = omni.physx.get_physx_interface().subscribe_physics_on_step_events(self._on_physics_step, pre_step=True, order=0)
 
         # the stage may already be open (extension enabled late or hot-reloaded): OPENED won't come then
         if self.usd_ctx.get_stage():
@@ -125,24 +131,61 @@ class Extension(omni.ext.IExt):
     def _setup_stage(self):
         self._teardown_stage()
         self.stage = self.usd_ctx.get_stage()
+        if not self.stage:
+            return
+        # composed changes from any layer of the stage (sublayers, references, session layer) arrive here
+        self._usd_listener = Tf.Notice.Register(Usd.Notice.ObjectsChanged, self._on_objects_changed, self.stage)
         self.update_opc_joints_dict()
         if self._opc_joints_signals:
-            self._ua_client.start(self._opc_joints_signals)
+            self._opc_client.start(self._opc_joints_signals)
         else:
             carb.log_warn("Monke Armbot: no joints with monkeSignalAPI pointing at a monkeMacAddressAPI device")
 
     def _teardown_stage(self):
-        self._ua_client.stop()
+        if self._rebuild_task:
+            self._rebuild_task.cancel()
+            self._rebuild_task = None
+        if self._usd_listener:
+            self._usd_listener.Revoke()
+            self._usd_listener = None
+        self._opc_client.stop()
         self._opc_joints_signals.clear()
         self._drive_targets.clear()
         self.stage = None
+
+    def _on_objects_changed(self, notice, stage):
+        """USD change notice. Runs inside the edit, so it only decides whether to schedule a rebuild.
+
+        Drive target writes from the physics step also land here, about 60 times a second;
+        they match neither check below and cost almost nothing.
+        """
+        resynced = notice.GetResyncedPaths()
+        changed = notice.GetChangedInfoOnlyPaths()
+        # a MAC, signal name or device target edited, authored or removed
+        watched = any(p.IsPropertyPath() and p.name in WATCHED_PROPERTIES for p in (*changed, *resynced))
+        # prims added or removed, references changed, API schemas applied or removed
+        structural = any(p.IsPrimPath() or p.IsAbsoluteRootPath() for p in resynced)
+        if watched or structural:
+            self._schedule_rebuild()
+
+    def _schedule_rebuild(self):
+        """Rebuild once edits stop for REBUILD_DELAY, so a burst of changes reconnects only once."""
+        if self._rebuild_task:
+            self._rebuild_task.cancel()
+        self._rebuild_task = asyncio.ensure_future(self._rebuild_later())
+
+    async def _rebuild_later(self):
+        await asyncio.sleep(REBUILD_DELAY)
+        self._rebuild_task = None       # so _setup_stage's teardown doesn't cancel this running task
+        carb.log_warn("Monke Armbot: stage changed, rebuilding the OPC UA mapping")
+        self._setup_stage()
 
     def _on_timeline_event(self, event):
         pass
 
     def _on_physics_step(self, dt):
         """Set each joint's drive target to the newest position from OPC UA."""
-        for path, rad in self._ua_client.latest.items():
+        for path, rad in self._opc_client.latest.items():
             attr = self._drive_targets.get(path)
             if attr:
                 attr.Set(math.degrees(rad))   # the server sends radians, USD angular drives use degrees
@@ -171,5 +214,5 @@ class Extension(omni.ext.IExt):
         self._teardown_stage()
         self._stage_sub = None
         self._timeline_sub = None
-        self._physx = None
+        self._physx_sub = None
         self.ui_builder.cleanup()

@@ -19,6 +19,9 @@ icon = "data/icon.png"
 
 [dependencies]
 "omni.kit.uiapp" = {}
+"omni.usd" = {}
+"omni.timeline" = {}
+"omni.physx" = {}
 
 # define the Python module that the extension provides
 [[python.module]]

@@ -21,11 +21,71 @@
 # SOFTWARE.
 # 
 
+import asyncio
+import math
 import carb
 import omni.ext
 import omni.kit.app
+import omni.physx
+import omni.timeline
+import omni.usd
 
+from asyncua import Client, ua
+from pxr import UsdPhysics
 from .ui_builder import UIBuilder
+
+
+class UaClient:
+    def __init__(self, url="opc.tcp://localhost:4840/monkeArm", ns="urn:monkearm:arm"):
+        self.url, self.ns = url, ns
+        self.latest = {}          # {prim path: value in radians}
+        self._prim_of = {}        # {node: prim path}
+        self._task = None
+
+    def start(self, signals):
+        """signals: [(mac, signal_name, prim_path)]"""
+        self.stop()
+        self.latest = {}
+        self._task = asyncio.ensure_future(self._run(signals))
+
+    def stop(self):
+        if self._task:
+            self._task.cancel()
+            self._task = None
+        self._prim_of = {}
+
+    async def _run(self, signals):
+        while True:                                   # reconnect loop
+            try:
+                async with Client(url=self.url) as client:
+                    idx = await client.get_namespace_index(self.ns)
+                    prim_of = {client.get_node(ua.NodeId(
+                        f"Arm_{mac.replace('-', '')}.{sig}.position", idx)): path
+                        for mac, sig, path in signals}
+                    # set before subscribing: notifications can arrive while subscribe_data_change awaits
+                    self._prim_of = prim_of
+                    sub = await client.create_subscription(20, self)
+                    nodes = list(prim_of)
+                    results = await sub.subscribe_data_change(nodes)
+                    for node, result in zip(nodes, results):
+                        if isinstance(result, ua.StatusCode):   # node not on the server
+                            carb.log_warn(f"OPC UA: no node {node.nodeid.Identifier} for {prim_of[node]}")
+                    ok = sum(not isinstance(r, ua.StatusCode) for r in results)
+                    carb.log_warn(f"OPC UA: connected to {self.url}, {ok} of {len(nodes)} signals subscribed")
+                    while True:
+                        await asyncio.sleep(1)
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception as e:
+                carb.log_warn(f"OPC UA: {e!r}, retrying")
+                await asyncio.sleep(2)
+
+    def datachange_notification(self, node, val, data):
+        path = self._prim_of.get(node)
+        if path is not None and val is not None:      # None: the server marked the value bad
+            self.latest[path] = val
 
 
 class Extension(omni.ext.IExt):
@@ -35,13 +95,81 @@ class Extension(omni.ext.IExt):
         """Method called when the extension is loaded/enabled"""
         carb.log_info(f"on_startup {ext_id}")
         ext_path = omni.kit.app.get_app().get_extension_manager().get_extension_path(ext_id)
+        self.usd_ctx = omni.usd.get_context()
+        self.stage = None
+        self.timeline = omni.timeline.get_timeline_interface()
+        self._opc_joints_signals = []   # [(mac, signal name, joint prim path)]
+        self._drive_targets = {}        # {joint prim path: drive targetPosition attribute}
+        self._ua_client = UaClient()
 
         # UI handler
         self.ui_builder = UIBuilder(window_title="Monke Armbot Controller", menu_path="Window/Monke Armbot Controller")
+
+        # subscribe to stage and timeline events
+        self._stage_sub = self.usd_ctx.get_stage_event_stream().create_subscription_to_pop(self._on_stage_event)
+        self._timeline_sub = self.timeline.get_timeline_event_stream().create_subscription_to_pop(self._on_timeline_event)
+        self._physx = omni.physx.get_physx_interface().subscribe_physics_on_step_events(self._on_physics_step, pre_step=True, order=0)
+
+        # the stage may already be open (extension enabled late or hot-reloaded): OPENED won't come then
+        if self.usd_ctx.get_stage():
+            self._setup_stage()
+
+    def _on_stage_event(self, event):
+        """Callback for stage events"""
+        if event.type == int(omni.usd.StageEventType.OPENED):
+            carb.log_info("Stage opened")
+            self._setup_stage()
+        elif event.type == int(omni.usd.StageEventType.CLOSING):
+            self._teardown_stage()
+
+    def _setup_stage(self):
+        self._teardown_stage()
+        self.stage = self.usd_ctx.get_stage()
+        self.update_opc_joints_dict()
+        if self._opc_joints_signals:
+            self._ua_client.start(self._opc_joints_signals)
+        else:
+            carb.log_warn("Monke Armbot: no joints with monkeSignalAPI pointing at a monkeMacAddressAPI device")
+
+    def _teardown_stage(self):
+        self._ua_client.stop()
+        self._opc_joints_signals.clear()
+        self._drive_targets.clear()
+        self.stage = None
+
+    def _on_timeline_event(self, event):
+        pass
+
+    def _on_physics_step(self, dt):
+        """Set each joint's drive target to the newest position from OPC UA."""
+        for path, rad in self._ua_client.latest.items():
+            attr = self._drive_targets.get(path)
+            if attr:
+                attr.Set(math.degrees(rad))   # the server sends radians, USD angular drives use degrees
+
+    def update_opc_joints_dict(self):
+        for prim in self.stage.Traverse():
+            if not prim.HasAPI("monkeSignalAPI"):
+                continue
+            signal_name = prim.GetAttribute("monke:signalName").Get()
+            if not signal_name:
+                carb.log_warn(f"Monke Armbot: {prim.GetPath()} has no monke:signalName, skipped")
+                continue
+            for target in prim.GetRelationship("monke:device").GetForwardedTargets():
+                target_prim = self.stage.GetPrimAtPath(target)
+                if target_prim and target_prim.HasAPI("monkeMacAddressAPI"):
+                    mac = target_prim.GetAttribute("monke:macAddress").Get()
+                    path = prim.GetPath()
+                    self._opc_joints_signals.append((mac, signal_name, path))
+                    self._drive_targets[path] = UsdPhysics.DriveAPI(prim, "angular").GetTargetPositionAttr()
 
     def on_shutdown(self):
         """Method called when the extension is disabled"""
         carb.log_info(f"on_shutdown")
 
         # clean up UI
+        self._teardown_stage()
+        self._stage_sub = None
+        self._timeline_sub = None
+        self._physx = None
         self.ui_builder.cleanup()

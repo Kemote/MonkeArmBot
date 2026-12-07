@@ -39,6 +39,14 @@ WATCHED_PROPERTIES = {"monke:macAddress", "monke:signalName", "monke:device"}
 REBUILD_DELAY = 0.5     # seconds without further changes before the mapping is rebuilt
 
 
+def normalize_mac(text):
+    """'28:05:a5:c4:ef:34' or '2805A5C4EF34' -> '28-05-A5-C4-EF-34', the server's format; None if not a MAC."""
+    digits = text.strip().replace(":", "").replace("-", "").upper()
+    if len(digits) != 12 or any(c not in "0123456789ABCDEF" for c in digits):
+        return None
+    return "-".join(digits[i:i + 2] for i in range(0, 12, 2))
+
+
 class UaClient:
     def __init__(self, url="opc.tcp://localhost:4840/monkeArm", ns="urn:monkearm:arm"):
         self.url, self.ns = url, ns
@@ -109,7 +117,8 @@ class Extension(omni.ext.IExt):
         self._rebuild_task = None       # pending debounced rebuild
 
         # UI handler
-        self.ui_builder = UIBuilder(window_title="Monke Armbot Controller", menu_path="Window/Monke Armbot Controller")
+        self.ui_builder = UIBuilder(window_title="Monke Armbot Controller", menu_path="Window/Monke Armbot Controller",
+                                    on_update_macs=self._apply_macs)
 
         # subscribe to stage and timeline events
         self._stage_sub = self.usd_ctx.get_stage_event_stream().create_subscription_to_pop(self._on_stage_event)
@@ -151,6 +160,7 @@ class Extension(omni.ext.IExt):
         self._opc_client.stop()
         self._opc_joints_signals.clear()
         self._drive_targets.clear()
+        self.ui_builder.set_robots({})      # no stage: empty table
         self.stage = None
 
     def _on_objects_changed(self, notice, stage):
@@ -190,7 +200,30 @@ class Extension(omni.ext.IExt):
             if attr:
                 attr.Set(math.degrees(rad))   # the server sends radians, USD angular drives use degrees
 
+    def _apply_macs(self, changes):
+        """Write MAC addresses edited in the UI to the session layer. changes: {device prim path: typed MAC}.
+
+        The session layer is the strongest layer and isn't saved with the stage, so this overrides
+        the assets' MACs for this session only. The USD change listener sees the edit and rebuilds
+        the mapping, which reconnects OPC UA with the new MACs and refreshes the table.
+        """
+        if not self.stage:
+            return
+        with Usd.EditContext(self.stage, self.stage.GetSessionLayer()):
+            for path, text in changes.items():
+                mac = normalize_mac(text)
+                if mac is None:
+                    carb.log_warn(f"Monke Armbot: {text!r} for {path} is not a MAC address, not applied")
+                    continue
+                prim = self.stage.GetPrimAtPath(path)
+                if not (prim and prim.HasAPI("monkeMacAddressAPI")):
+                    carb.log_warn(f"Monke Armbot: {path} has no monkeMacAddressAPI, MAC not applied")
+                    continue
+                prim.GetAttribute("monke:macAddress").Set(mac)
+                carb.log_warn(f"Monke Armbot: {path} MAC set to {mac} on the session layer")
+
     def update_opc_joints_dict(self):
+        robots_data = {}                # {device prim path: {"mac": mac}}, one row per device, for the UI
         for prim in self.stage.Traverse():
             if not prim.HasAPI("monkeSignalAPI"):
                 continue
@@ -205,6 +238,10 @@ class Extension(omni.ext.IExt):
                     path = prim.GetPath()
                     self._opc_joints_signals.append((mac, signal_name, path))
                     self._drive_targets[path] = UsdPhysics.DriveAPI(prim, "angular").GetTargetPositionAttr()
+                    if target not in robots_data:
+                        robots_data[target] = {"mac": mac}
+
+        self.ui_builder.set_robots(robots_data)
 
     def on_shutdown(self):
         """Method called when the extension is disabled"""
